@@ -12,9 +12,9 @@ sh.CurrentDirectory = base
 ' FSO reports False for some valid Unicode (e.g. Chinese) folder names,
 ' while CreateProcess handles them fine. Try-and-fallback instead.
 On Error Resume Next
-sh.Run """" & base & "\runtime\pythonw.exe"" app.py", 1, False
+sh.Run """" & base & "\runtime\pythonw.exe"" app\app.py", 1, False
 If Err.Number <> 0 Then
     Err.Clear
-    sh.Run "pythonw.exe app.py", 1, False
+    sh.Run "pythonw.exe app\app.py", 1, False
 End If
 On Error GoTo 0

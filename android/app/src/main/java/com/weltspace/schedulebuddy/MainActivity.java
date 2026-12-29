@@ -19,24 +19,29 @@ import android.widget.Toast;
 import androidx.core.content.FileProvider;
 import androidx.webkit.WebViewAssetLoader;
 
-import java.io.ByteArrayInputStream;
+import org.json.JSONObject;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
 
 /**
  * 纯离线壳：整个前端打包在 assets/www/，通过 WebViewAssetLoader 以
  * https://appassets.androidplatform.net/assets/ 的正规 origin 加载
  * （IndexedDB / localStorage 在 file:// 下不可靠，必须用这种方式）。
  *
- * 数据（IndexedDB：日程、长期任务、设置、背景图、AI Key）全部存在
+ * 数据（IndexedDB：日程、备忘录、设置、背景图、AI Key）全部存在
  * APP 私有空间 /data/data/com.weltspace.schedulebuddy/，只有卸载才会清掉。
  *
  * 与网页的桥（window.AndroidBridge）：
  * - shareSync(fileName, json)：导出同步包 → 系统分享面板（微信/QQ/保存文件）
+ * - httpPostAsync(reqId, url, headers, body)：后台线程转发 AI 请求（避开 WebView CORS）。
  * - 微信里"用其他应用打开→日程助手"：ACTION_SEND/VIEW 收到 json，
  *   base64 注入 window.__sbReceiveSharedFile，走网页端原有的防呆导入流程。
  */
@@ -68,18 +73,13 @@ public class MainActivity extends Activity {
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(false);
         s.setJavaScriptCanOpenWindowsAutomatically(false);
+        // 扫码同步：允许页面（https://appassets.androidplatform.net）访问电脑局域网 http:// 临时同步服务
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
 
         web.setWebViewClient(new WebViewClient() {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                Uri u = request.getUrl();
-                if ("appassets.androidplatform.net".equals(u.getHost())
-                        && u.getPath() != null && u.getPath().endsWith("/sw.js")) {
-                    // 前端已内置且本地加载，Service Worker 只会在升级后吐旧缓存，直接 404 掉
-                    return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found",
-                            null, new ByteArrayInputStream(new byte[0]));
-                }
-                return assetLoader.shouldInterceptRequest(u);
+                return assetLoader.shouldInterceptRequest(request.getUrl());
             }
 
             @Override
@@ -96,7 +96,7 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 pageReady = true;
-                // 告诉页面"你在独立 APK 里"（比 JS 桥注入时机更可靠），隐藏安装入口等
+                // 告诉页面"你在独立 APK 里"（比 JS 桥注入时机更可靠），隐藏电脑端专属入口等
                 view.evaluateJavascript(
                         "document.body.classList.add('apk-mode')", null);
                 injectSharedFile();   // 若是带着微信收到的文件冷启动进来的
@@ -192,13 +192,76 @@ public class MainActivity extends Activity {
     }
 
     private class Bridge {
-        @JavascriptInterface
-        public String appVersion() {
+        /**
+         * 本地 AI 请求转发：WebView 里的 fetch 直连第三方 AI 接口会触发 CORS 预检，
+         * 而智谱等网关的 OPTIONS 响应不带 Access-Control-Allow-*，会被浏览器拦截报网络错误。
+         * 走原生 HttpURLConnection 不受 CORS 限制（返回 {"status":200,"body":"..."} 或 {"error":"..."}）。
+         */
+        private String doHttpPost(String urlStr, String headersJson, String body) {
+            HttpURLConnection conn = null;
             try {
-                return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+                URL url = new URL(urlStr);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(20000);
+                conn.setReadTimeout(60000);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                JSONObject hj = new JSONObject(headersJson == null || headersJson.isEmpty() ? "{}" : headersJson);
+                Iterator<String> keys = hj.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    String v = hj.optString(k, "");
+                    if (v != null && !v.isEmpty()) conn.setRequestProperty(k, v);
+                }
+                byte[] payload = (body == null ? "" : body).getBytes(StandardCharsets.UTF_8);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(payload);
+                }
+                int status = conn.getResponseCode();
+                InputStream is = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream();
+                ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                if (is != null) {
+                    try (InputStream in = is) {
+                        byte[] chunk = new byte[8192];
+                        int n;
+                        while ((n = in.read(chunk)) > 0) buf.write(chunk, 0, n);
+                    }
+                }
+                JSONObject res = new JSONObject();
+                res.put("status", status);
+                res.put("body", new String(buf.toByteArray(), StandardCharsets.UTF_8));
+                return res.toString();
             } catch (Exception e) {
-                return "";
+                JSONObject res = new JSONObject();
+                try {
+                    String msg = e.getMessage();
+                    res.put("error", msg == null ? e.getClass().getSimpleName() : msg);
+                } catch (Exception ignored) { }
+                return res.toString();
+            } finally {
+                if (conn != null) conn.disconnect();
             }
+        }
+
+        /**
+         * 异步版本：立即返回，后台线程发请求，完成后通过 window.__sbNativeHttpDone(reqId, resultJson) 回调。
+         * 同步 @JavascriptInterface 会阻塞 WebView 的 JS 线程，AI 请求耗时长会导致整个界面卡死，所以必须异步。
+         */
+        @JavascriptInterface
+        public void httpPostAsync(final String reqId, final String urlStr,
+                                  final String headersJson, final String body) {
+            new Thread(() -> {
+                final String result = doHttpPost(urlStr, headersJson, body);
+                runOnUiThread(() -> {
+                    try {
+                        if (web == null) return;
+                        String js = "window.__sbNativeHttpDone && window.__sbNativeHttpDone("
+                                + JSONObject.quote(reqId) + "," + JSONObject.quote(result) + ");";
+                        web.evaluateJavascript(js, null);
+                    } catch (Exception ignored) { }
+                });
+            }, "sb-http-" + reqId).start();
         }
 
         /** 导出同步包：写入 cache 后经 FileProvider 调系统分享面板 */
